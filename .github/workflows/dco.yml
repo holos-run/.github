@@ -36,7 +36,8 @@
 # In the report, markdown and HTML both render. Put that text only in the fenced
 # block of failureList, through oneLine. Contributors paste the commands into a
 # shell: put nothing in them but commit IDs. Branch names can hold "$", "`",
-# ";" and "&".
+# ";" and "&". Never print a command that can destroy work, or that signs off
+# another person's commit. If unsure, print none and say to ask a maintainer.
 name: DCO
 
 on:
@@ -128,16 +129,14 @@ jobs:
               for (const { commit, signoffs } of failures) {
                 const subject = oneLine(commit.commit.message.split('\n')[0], 72)
                 lines.push(`${commit.sha.slice(0, 12)}  ${subject}`,
-                  `    author email:   ${oneLine(commit.commit.author.email, 100) || '(none)'}`)
+                  `    author email: ${oneLine(commit.commit.author.email, 100) || '(none)'}`)
                 for (const email of signoffs.slice(0, 2)) {
-                  lines.push(`    sign-off email: ${oneLine(email, 100) || '(none)'}`)
+                  lines.push(`    signed off:   ${oneLine(email, 100) || '(none)'} (does not match)`)
                 }
                 if (signoffs.length > 2) {
-                  lines.push(`    and ${signoffs.length - 2} more sign-off emails`)
+                  lines.push(`    and ${signoffs.length - 2} more that do not match`)
                 }
-                lines.push(signoffs.length === 0
-                  ? '    problem:        no Signed-off-by trailer'
-                  : '    problem:        no sign-off email matches the author email')
+                if (signoffs.length === 0) lines.push('    signed off:   no')
               }
               return ['```text', ...lines, '```']
             }
@@ -169,24 +168,59 @@ jobs:
 
             // GitHub says which contributing guide applies: the repository's
             // own, or else the default one in holos-run/.github.
-            async function contributingURL() {
+            async function contributingGuide() {
               try {
                 const { data } = await github.rest.repos.getCommunityProfileMetrics(context.repo)
                 const url = data.files.contributing.html_url
-                if (/^https:\/\/github\.com\/[\w./-]+$/.test(url)) return url
+                if (/^https:\/\/github\.com\/[\w./-]+$/.test(url)) {
+                  return `[contributing guide](${url})`
+                }
               } catch {
-                core.info('Could not look up the contributing guide. The report links the default one.')
+                core.info('Could not look up the contributing guide.')
               }
-              return 'https://github.com/holos-run/.github/blob/main/CONTRIBUTING.md'
+              return '[default contributing guide of holos-run]' +
+                '(https://github.com/holos-run/.github/blob/main/CONTRIBUTING.md) (this check ' +
+                'could not look up the guide of this repository)'
             }
 
             async function fixReport(headline, failures) {
               const head = event.head.sha
               if (!isCommitID(head)) throw new Error('unexpected head commit ID')
-              // Amend changes only the newest commit.
+              const report = [
+                headline,
+                '',
+                ...failureList(failures),
+                '',
+                '### How to fix this',
+                '',
+                'A maintainer cannot sign off for an author. See the ' +
+                  '[Developer Certificate of Origin](https://developercertificate.org/) and the ' +
+                  `${await contributingGuide()}.`,
+                '',
+              ]
+              const noCommands = (why) =>
+                [...report, `**No commands:** ${why} Ask a maintainer in a comment here.`].join('\n')
+
+              // Amend changes only the newest commit. A rebase rewrites every
+              // commit of the pull request, except the merge commits.
               const amend = failures.length === 1 && failures[0].commit.sha === head &&
                 failures[0].commit.parents.length < 2
-              const merges = commits.some((commit) => commit.parents.length > 1)
+              const rewritten = amend ? [failures[0].commit]
+                : commits.filter((commit) => commit.parents.length < 2)
+              // The commands sign off every rewritten commit as whoever runs
+              // them, so those commits must have one author.
+              const authors = new Set(rewritten.map(
+                (commit) => (commit.commit.author.email || '').toLowerCase()))
+              if (authors.size > 1) {
+                return noCommands('the commits of this PR have more than one author email. Each ' +
+                  'author must sign off their own commits. If every address is yours, say so.')
+              }
+              if (authors.has('')) return noCommands('a commit has no author email.')
+              // A sign-off alone is the subject of the message, not a trailer.
+              if (failures.some(({ commit }) =>
+                !commit.commit.message.replace(/^signed-off-by:.*$/gim, '').trim())) {
+                return noCommands('a commit has an empty message.')
+              }
               let base = null
               if (!amend) {
                 try {
@@ -194,93 +228,50 @@ jobs:
                 } catch {
                   core.info('Could not work out the commit to rebase onto.')
                 }
-              }
-              const code = (...lines) => ['', '   ```sh', ...lines.map((line) => `   ${line}`), '   ```', '']
-              const report = [
-                headline,
-                '',
-                '### Commits that fail',
-                '',
-                ...failureList(failures),
-                '',
-                '### How to fix this',
-                '',
-                'With a sign-off you certify the ' +
-                  '[Developer Certificate of Origin](https://developercertificate.org/). ' +
-                  'It must be the commit author\'s own, so a maintainer cannot add it for you. ' +
-                  `See the [contributing guide](${await contributingURL()}).`,
-                '',
-              ]
-              if (!amend && !base) {
-                report.push('This check could not find a commit that is safe to rebase onto, so it gives ' +
-                  'no commands. Do not guess one: a rebase onto the wrong commit rewrites commits that are ' +
-                  'not part of this pull request. Re-run this check. If you see this again, ask a ' +
-                  'maintainer in a comment on the pull request.')
-                return report.join('\n')
-              }
-              report.push(
-                '1. Check out the branch of this pull request, with no uncommitted or staged changes. ' +
-                  `\`git rev-parse HEAD\` should print \`${head}\`. If it does not, your branch and the ` +
-                  'pull request differ. Find out why before you go on.',
-                '2. The commands sign off as **you**. Run `git var GIT_COMMITTER_IDENT`. Its email must ' +
-                  'be the author email listed above. If that email is yours but git shows another, run ' +
-                  '`git config user.email "you@example.com"` with that email in place of the example. ' +
-                  'If that email is wrong, see "If a commit still fails" below.')
-              const log = 'git log --format="%h %ae %s"'
-              if (amend) {
-                report.push('3. Sign off the newest commit, and push it:',
-                  ...code('git commit --amend -s --no-edit', 'git push --force-with-lease'))
-              } else {
-                const range = base === '--root' ? 'HEAD' : `${base}..HEAD`
-                report.push(`3. See what the rebase starts from. This must list the ${commits.length} ` +
-                  'commits of this pull request and no others:',
-                  ...code(`${log} ${range}`))
-                if (base !== '--root') {
-                  report.push(`   \`${base.slice(0, 12)}\` is the commit under your changes. Do not put ` +
-                    '`main` or `origin/main` in its place: in a clone of a fork they can be old, and the ' +
-                    'rebase then rewrites commits that are not yours.', '')
-                }
-                if (!merges) {
-                  report.push('4. Sign off the commits, and push them:',
-                    ...code(`git rebase --signoff ${base}`, 'git push --force-with-lease'))
-                } else {
-                  report.push('4. This pull request has merge commits. The rebase removes them, and puts ' +
-                    'your other commits in one line:',
-                    ...code(`git rebase --signoff ${base}`),
-                    '5. Check that the rebase kept your files as they were. This must print nothing:',
-                    ...code(`git diff ${head} HEAD`),
-                    '6. Only if it printed nothing, push:',
-                    ...code('git push --force-with-lease'),
-                    '   If the rebase stops on a conflict, run `git rebase --abort`. If `git diff` printed ' +
-                      `anything, do not push: run \`git reset --keep ${head}\`. Then, **only if every ` +
-                      'commit in step 3 is yours**, you can replace them all with one signed-off commit ' +
-                      'and push it. Otherwise, ask a maintainer.',
-                    ...code(`git reset --soft ${base}`, 'git commit -s', 'git push --force-with-lease'))
+                if (!base) {
+                  return noCommands('this check found no commit that is safe to rebase onto. Do not ' +
+                    'guess one.')
                 }
               }
-              report.push('', '### If a commit still fails', '',
-                '- **Another person is the author.** These commands add your sign-off, not theirs. They ' +
-                  'run without an error, but that commit still fails. Its author must sign it off. Ask ' +
-                  'them to do it on this branch, or to give you the signed-off commit.')
-              if (!amend) {
-                report.push('- The rebase also adds your sign-off to the other commits that it rewrites, ' +
-                  'including other people\'s. Check that the Developer Certificate of Origin lets you ' +
-                  'certify them.')
+              const merges = !amend && commits.some((commit) => commit.parents.length > 1)
+
+              let number = 0
+              const step = (text, command) => {
+                report.push(`${++number}. ${text}`)
+                if (command) report.push('', '   ```sh', `   ${command}`, '   ```', '')
               }
-              const reset = 'git commit --amend --reset-author -s --no-edit'
+              report.push('**Only for commits you wrote.** If the author email above is not yours, ' +
+                'stop. If a step goes differently, stop and ask a maintainer.', '')
+              step(`On the PR branch, \`git rev-parse HEAD\` prints \`${head}\`, and ` +
+                '`git status --short -uno` prints nothing.')
+              step('`git var GIT_COMMITTER_IDENT` shows the author email above. If not, run ' +
+                '`git config user.email "you@example.com"` with that email.')
+              report.push('', 'If your commits need signatures, add `-S` just before ' +
+                `\`${amend ? '--amend' : '--signoff'}\` in step 3.`, '')
               if (amend) {
-                report.push('- **The commit is yours, but its author email is wrong.** Set `user.email` ' +
-                  'to the right address. In place of the commit command in step 3, run this. It makes ' +
-                  'you the author:', '', '  ```sh', `  ${reset}`, '  ```', '')
+                step('Sign off:', 'git commit --amend --allow-empty -s --no-edit')
               } else {
-                report.push('- **The commits are yours, but an author email is wrong.** Set `user.email` ' +
-                  'to the right address. In place of the rebase command in step 4, run this, **only if ' +
-                  'every commit in step 3 is yours**. It makes you the author of all of them:',
-                  '', '  ```sh', `  git rebase --exec "${reset}" ${base}`, '  ```', '')
+                // Without the flag, the setting rebase.rebaseMerges keeps merges.
+                const flag = merges ? '--no-rebase-merges ' : ''
+                step((merges ? 'Sign off. This removes your merge commits.' : 'Sign off.') +
+                  (base === '--root' ? '' : ' Keep this ID: `main` can be old in a fork.'),
+                `git rebase ${flag}--signoff ${base}`)
+                report.push('   Conflict? Run `git rebase --abort` and ask.', '')
               }
-              report.push('- **Signed commits.** If your commits have a GPG or SSH signature, or this ' +
-                'repository requires one, add `-S` right after each `git commit` and `git rebase` ' +
-                'above, also one inside quotes. Without it, a rewrite can drop the signature.')
+              if (merges) {
+                step('This must print nothing:', `git diff ${head} HEAD`)
+                report.push(`   Otherwise do not push. Run \`git reset --keep ${head}\` and ask.`, '')
+              }
+              // A bare push can go to another branch, such as the main branch of
+              // the base repository, with some push.default settings. And
+              // --force-if-includes looks at the local branch with the name of
+              // the destination, which can be another than the one pushed. The
+              // old ID in the dry run catches both: it is what the push replaces.
+              step('Check the push (sends nothing; Git 2.30+). Expect one `->` line, starting ' +
+                `\`+ ${head.slice(0, 7)}\`, to the PR branch in the repository it comes from ` +
+                '(such as your fork):',
+                'git push --dry-run --force-with-lease --force-if-includes')
+              step('Push:', 'git push --force-with-lease --force-if-includes')
               return report.join('\n')
             }
 

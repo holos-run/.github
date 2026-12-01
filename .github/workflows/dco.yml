@@ -2,12 +2,18 @@
 #
 # Each covered repository calls this workflow from a job with the id "dco":
 #
-#   on: pull_request
+#   on:
+#     pull_request:
+#       types: [opened, synchronize, reopened, edited]
 #   permissions:
 #     contents: read
 #   jobs:
 #     dco:
 #       uses: holos-run/.github/.github/workflows/dco.yml@<full commit SHA>
+#
+# "edited" runs the check again when the base branch changes, which changes
+# the commits in the pull request. Do not filter it with a job-level "if": a
+# skipped job reports success.
 #
 # The required status check is named "dco / dco" (<caller job> / <called job>)
 # in every repository. Rulesets require that exact name, so do not rename the

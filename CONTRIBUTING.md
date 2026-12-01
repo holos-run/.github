@@ -21,9 +21,9 @@ Signed-off-by: Your Name <you@example.com>
 
 The email in this line must match the email of the commit's author. Upper and
 lower case do not matter. A GitHub `users.noreply.github.com` address works
-too, if it is also the author's email. Keep the line in the last paragraph of
-the message, with no blank line between it and other lines such as
-`Co-authored-by`. Sign off only for yourself.
+too, if it is also the author's email. Put the line in the last paragraph of
+the message, with a blank line above that paragraph and none between the line
+and others such as `Co-authored-by`. Sign off only for yourself.
 
 If you commit in the GitHub web UI, GitHub adds the sign-off for you. This is a
 GitHub setting, "Require contributors to sign off on web-based commits".

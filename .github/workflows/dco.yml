@@ -1,0 +1,132 @@
+# Developer Certificate of Origin (DCO) check, shared by holos-run repositories.
+#
+# Each covered repository calls this workflow from a job with the id "dco":
+#
+#   on: pull_request
+#   permissions:
+#     contents: read
+#   jobs:
+#     dco:
+#       uses: holos-run/.github/.github/workflows/dco.yml@<full commit SHA>
+#
+# The required status check is named "dco / dco" (<caller job> / <called job>)
+# in every repository. Rulesets require that exact name, so do not rename the
+# job below, give it a "name", or use a different caller job id.
+#
+# The check passes a pull request that a bot opened. Otherwise every commit,
+# except merge commits, needs a Signed-off-by trailer with the commit author's
+# email. It fails if it cannot read every commit in the pull request. GitHub
+# lists at most 250.
+#
+# Security: pull requests from forks run this. Keep it on pull_request (never
+# pull_request_target) and ubuntu-latest, with read-only permissions and no
+# checkout. Anyone can write the commit messages, names and emails: treat them
+# as data. Do not put ${{ }} expressions in the script, and do not print that
+# text to the log, where the runner reads lines that start with "::".
+name: DCO
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  dco:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # Enough to list the commits of a pull request in a public repository.
+      # A private repository would also need "pull-requests: read".
+      contents: read
+    steps:
+      - name: Check commit sign-offs
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          # An error thrown anywhere in the script fails the step.
+          script: |
+            const maxCommits = 250
+
+            if (context.eventName !== 'pull_request') {
+              core.setFailed(`The DCO check runs on pull_request events only, not ${context.eventName}.`)
+              return
+            }
+            const event = context.payload.pull_request
+
+            // Decide by who opened the pull request. Anyone can set a commit
+            // author to look like a bot.
+            if (event.user.type === 'Bot') {
+              core.info('A bot opened this pull request. No sign-off is needed.')
+              return
+            }
+
+            const request = { ...context.repo, pull_number: event.number }
+            const commits = await github.paginate(github.rest.pulls.listCommits, { ...request, per_page: 100 })
+            const { data: pull } = await github.rest.pulls.get(request)
+
+            // The result is reported on the head commit of the event, so the
+            // commits checked must be the ones that end at that commit.
+            if (pull.head.sha !== event.head.sha) {
+              core.setFailed('The pull request head changed after this run started. See the run for the new head.')
+              return
+            }
+            if (pull.commits > maxCommits) {
+              core.setFailed(`This pull request has ${pull.commits} commits. GitHub lists at most ${maxCommits}, ` +
+                'so they cannot all be checked. Squash commits or split the pull request.')
+              return
+            }
+            const listed = new Set(commits.map((commit) => commit.sha))
+            if (commits.length !== pull.commits || listed.size !== commits.length || !listed.has(event.head.sha)) {
+              core.setFailed(`Could not list every commit: got ${commits.length} of ${pull.commits}. Re-run this check.`)
+              return
+            }
+
+            // Returns the emails in the Signed-off-by trailers of a message.
+            // git decides what is a trailer, so the same text elsewhere in the
+            // message does not count. The message goes to git on stdin.
+            async function signoffEmails(message) {
+              const { stdout } = await exec.getExecOutput(
+                'git', ['interpret-trailers', '--parse', '--no-divider'], {
+                  input: Buffer.from(message.replace(/\r\n/g, '\n') + '\n'),
+                  cwd: '/',
+                  env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null' },
+                  silent: true,
+                })
+              return stdout.split('\n')
+                .map((line) => line.match(/^signed-off-by:.*<([^<>]*)>$/i))
+                .filter(Boolean)
+                .map((match) => match[1].trim())
+            }
+
+            const failures = []
+            for (const commit of commits) {
+              // Merge commits are skipped, so "Update branch" does not fail.
+              if (commit.parents.length > 1) {
+                core.info(`skip ${commit.sha} (merge commit)`)
+                continue
+              }
+              // The git author, not the GitHub account that matches it. A
+              // noreply address gets no special rule: it must match too.
+              const author = (commit.commit.author.email || '').toLowerCase()
+              const signoffs = await signoffEmails(commit.commit.message)
+              if (author && signoffs.some((email) => email.toLowerCase() === author)) {
+                core.info(`ok   ${commit.sha}`)
+                continue
+              }
+              const reason = signoffs.length === 0
+                ? 'no Signed-off-by trailer'
+                : 'no Signed-off-by trailer has the commit author email'
+              failures.push({ commit, signoffs, reason })
+            }
+
+            if (failures.length > 0) {
+              for (const { commit, reason } of failures) {
+                core.info(`FAIL ${commit.sha}: ${reason}`)
+              }
+              const shas = failures.map(({ commit }) => commit.sha.slice(0, 12)).join(', ')
+              core.setFailed(`Missing the author's DCO sign-off on: ${shas}. Each commit needs a ` +
+                'Signed-off-by trailer with its author email ("git commit -s"). ' +
+                'See https://developercertificate.org/')
+              return
+            }
+            core.info('Every commit that needs a sign-off has one.')
